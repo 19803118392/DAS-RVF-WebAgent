@@ -12,11 +12,11 @@ set -euo pipefail
 STEPS=100
 TASK="webshop"
 CONFIG="_6_webshop"
-SAVE_FREQ=100
+SAVE_FREQ=50
 NUM_GROUPS=8
 GROUP_SIZE=16
 COMBOS_SELECTION=""
-FILTER_MODES=("filter" "nofilter")
+FILTER_MODES=("nofilter" "fixed" "anneal" "adaptive")
 FILTERS_OPTION="all"
 SELECTED_FILTERS=("${FILTER_MODES[@]}")
 
@@ -36,8 +36,10 @@ usage() {
     echo "  --gpus-per-exp N      GPUs per experiment (default: 1)"
     echo "  --cooldown SECONDS    Cooldown between runs on the same GPU group (default: 30)"
     echo "  --gpu-memory-utilization V  Rollout gpu_memory_utilization (default: 0.3)"
-    echo "  --save-freq N         Checkpoint save frequency (default: 100)"
-    echo "  --filters LIST        Comma-separated filter modes (filter,nofilter,all). Default: all"
+    echo "  --num-groups N        Rollout groups (default: 8)"
+    echo "  --group-size N        Rollouts per group (default: 16)"
+    echo "  --save-freq N         Checkpoint save frequency (default: 50)"
+    echo "  --filters LIST        Modes: nofilter,fixed,anneal,adaptive,all (filter=fixed)"
     echo "  --combos LIST         Comma-separated 1-based combo indices to run (e.g., 2,3,4). Default: all"
     echo "  -h, --help            Show this help"
     exit 0
@@ -55,6 +57,10 @@ while [ $# -gt 0 ]; do
         --cooldown=*) COOLDOWN_SECONDS="${1#*=}"; shift ;;
         --gpu-memory-utilization) GPU_MEMORY_UTILIZATION="$2"; shift 2 ;;
         --gpu-memory-utilization=*) GPU_MEMORY_UTILIZATION="${1#*=}"; shift ;;
+        --num-groups) NUM_GROUPS="$2"; shift 2 ;;
+        --num-groups=*) NUM_GROUPS="${1#*=}"; shift ;;
+        --group-size) GROUP_SIZE="$2"; shift 2 ;;
+        --group-size=*) GROUP_SIZE="${1#*=}"; shift ;;
         --save-freq) SAVE_FREQ="$2"; shift 2 ;;
         --save-freq=*) SAVE_FREQ="${1#*=}"; shift ;;
         --filters) FILTERS_OPTION="$2"; shift 2 ;;
@@ -113,6 +119,11 @@ fi
 
 if ! [[ "$GPUS_PER_EXP" =~ ^[0-9]+$ ]] || [ "$GPUS_PER_EXP" -lt 1 ]; then
     echo "Error: --gpus-per-exp must be a positive integer"
+    exit 1
+fi
+if ! [[ "$NUM_GROUPS" =~ ^[0-9]+$ ]] || [ "$NUM_GROUPS" -lt 1 ] || \
+   ! [[ "$GROUP_SIZE" =~ ^[0-9]+$ ]] || [ "$GROUP_SIZE" -lt 1 ]; then
+    echo "Error: --num-groups and --group-size must be positive integers"
     exit 1
 fi
 if (( ${#GPUS[@]} < GPUS_PER_EXP )); then
@@ -220,9 +231,10 @@ get_gpu_label_for_list() {
 
 GPU_MODEL_LABEL=$(get_gpu_model_label)
 GPU_LOG_LABEL="${GPUS_PER_EXP}x${GPU_MODEL_LABEL}"
-LOG_FILE="logs/webshop_small_combos.log"
+RUN_NAMESPACE="${DAS_RVF_RUN_NAMESPACE:-webshop_small_combos}"
+LOG_FILE="logs/${RUN_NAMESPACE}.log"
 RESULT_ROOT="logs"
-CHECKPOINT_ROOT="model_saving/webshop_small_combos"
+CHECKPOINT_ROOT="model_saving/${RUN_NAMESPACE}"
 
 mkdir -p logs
 mkdir -p "$RESULT_ROOT"
@@ -243,15 +255,26 @@ run_experiment() {
     local model_path
     model_path=$(get_model_path "$model_name")
 
-    local filter_value
-    local include_zero
-    if [ "$filter" = "filter" ]; then
-        filter_value=0.9
-        include_zero=False
-    else
-        filter_value=1.0
-        include_zero=True
-    fi
+    local filter_value include_zero adaptive_enabled adaptive_mode
+    case "$filter" in
+        nofilter)
+            filter_value=1.0; include_zero=True; adaptive_enabled=False; adaptive_mode=signal
+            ;;
+        fixed|filter)
+            filter="fixed"
+            filter_value=0.9; include_zero=False; adaptive_enabled=False; adaptive_mode=signal
+            ;;
+        anneal)
+            filter_value=0.98; include_zero=False; adaptive_enabled=True; adaptive_mode=anneal
+            ;;
+        adaptive)
+            filter_value=0.98; include_zero=False; adaptive_enabled=True; adaptive_mode=signal
+            ;;
+        *)
+            echo "Unknown filter mode: ${filter}" >&2
+            return 2
+            ;;
+    esac
     local filter_strategy="top_p"
 
     local common_overrides=(
@@ -267,6 +290,15 @@ run_experiment() {
         "actor_rollout_ref.rollout.rollout_filter_type=largest"
         "actor_rollout_ref.rollout.rollout_filter_metric=reward_variance"
         "actor_rollout_ref.rollout.rollout_filter_include_zero=${include_zero}"
+        "actor_rollout_ref.rollout.adaptive_filter.enabled=${adaptive_enabled}"
+        "actor_rollout_ref.rollout.adaptive_filter.mode=${adaptive_mode}"
+        "actor_rollout_ref.rollout.adaptive_filter.min_value=0.80"
+        "actor_rollout_ref.rollout.adaptive_filter.max_value=0.98"
+        "actor_rollout_ref.rollout.adaptive_filter.warmup_steps=10"
+        "actor_rollout_ref.rollout.adaptive_filter.anneal_end_step=60"
+        "actor_rollout_ref.rollout.adaptive_filter.ema_decay=0.90"
+        "actor_rollout_ref.rollout.adaptive_filter.eps=1.0e-8"
+        "custom_envs.WebShop.max_actions_per_traj=12"
     )
 
     local env_overrides=()
@@ -281,7 +313,7 @@ run_experiment() {
     read -r -a algo_args <<< "$algo_overrides"
 
     local name="${task}-${algo}-${filter}-${model_name}-${NUM_GROUPS}x${GROUP_SIZE}-linear"
-    local task_dir="${RESULT_ROOT}/webshop_small_combos"
+    local task_dir="${RESULT_ROOT}/${RUN_NAMESPACE}"
     local log_path="${task_dir}/${name}.log"
     local checkpoint_dir="${CHECKPOINT_ROOT}/${model_name}/${algo}/${filter}/${name}"
     local gpus_per_exp
@@ -293,12 +325,15 @@ run_experiment() {
     START=$(date +%s)
     CUDA_VISIBLE_DEVICES="${gpu_list}" python train.py --config-name "$config" \
         model_path="${model_path}" \
+        seed.train=42 \
         micro_batch_size_per_gpu=1 \
         agent_proxy.max_turn=12 \
         trainer.project_name="main_webshop" \
         trainer.total_training_steps="${STEPS}" \
         trainer.experiment_name="${name}" \
         trainer.save_freq="${SAVE_FREQ}" \
+        trainer.max_actor_ckpt_to_keep=2 \
+        trainer.max_critic_ckpt_to_keep=2 \
         trainer.default_local_dir="${checkpoint_dir}" \
         trainer.logger="['console','wandb']" \
         trainer.val_before_train=True \
@@ -387,8 +422,11 @@ resolve_filter_selection() {
     for candidate in "${candidates[@]}"; do
         candidate="${candidate// /}"
         case "$candidate" in
-            filter|nofilter)
+            nofilter|fixed|anneal|adaptive)
                 SELECTED_FILTERS+=("$candidate")
+                ;;
+            filter)
+                SELECTED_FILTERS+=("fixed")
                 ;;
             "")
                 continue
@@ -552,7 +590,7 @@ done
                 continue
             fi
             name="${task}-${algo}-${filter}-${model_name}-${NUM_GROUPS}x${GROUP_SIZE}-linear"
-            task_dir="${RESULT_ROOT}/webshop_small_combos"
+            task_dir="${RESULT_ROOT}/${RUN_NAMESPACE}"
             if [ -f "${task_dir}/${name}.result" ]; then
                 cat "${task_dir}/${name}.result"
             else
@@ -561,3 +599,17 @@ done
         done
     done
 } | tee -a "$LOG_FILE"
+
+FAILED_RUNS=0
+for exp in "${EXPERIMENTS[@]}"; do
+    IFS='|' read -r exp_group task model_name algo filter config <<< "$exp"
+    name="${task}-${algo}-${filter}-${model_name}-${NUM_GROUPS}x${GROUP_SIZE}-linear"
+    result_file="${RESULT_ROOT}/${RUN_NAMESPACE}/${name}.result"
+    if [ ! -f "$result_file" ] || ! grep -q 'status=success' "$result_file"; then
+        FAILED_RUNS=$((FAILED_RUNS + 1))
+    fi
+done
+if [ "$FAILED_RUNS" -gt 0 ]; then
+    echo "Error: ${FAILED_RUNS} experiment(s) failed or produced no result." >&2
+    exit 1
+fi

@@ -20,8 +20,10 @@ register_resolvers()
 @dataclass
 class EnvStatus:
     """Status of an environment"""
-    truncated: bool = False # done but not success
-    terminated: bool = False # done and success
+    truncated: bool = False # stopped by the action/time limit
+    terminated: bool = False # environment reached a terminal state
+    timeout: bool = False
+    success: bool = False
     num_actions: int = 0 # current action step (single action)
     rewards: List[float] = field(default_factory=list) # rewards for each turn
     seed: Optional[int] = None # what seed is used to reset this environment
@@ -164,6 +166,10 @@ class EnvStateManager:
         # update rollout cache
         for cache, env in zip(rollout_cache, envs):
             next_state = reset_results[env['env_id']]
+            cache['env_seed'] = int(env['status'].seed)
+            cache['task_id'] = getattr(
+                env['env'], 'current_task_id', int(env['status'].seed)
+            )
             cache['history'] = self._update_cache_history(cache['history'], next_state=next_state, actions_left=env['max_actions_per_traj'], num_actions_info=None)
             
         self.rollout_cache = rollout_cache
@@ -183,6 +189,8 @@ class EnvStateManager:
         def _execute_actions(env, actions):
             acc_reward, turn_info, turn_done = 0, {}, False
             raw_acc_reward = 0.0
+            invalid_action_count = 0
+            ineffective_action_count = 0
             executed_actions = []
             for action in actions:
                 _, reward, done, info = env.step(action)
@@ -191,6 +199,8 @@ class EnvStateManager:
                     raw_acc_reward += float(info.get('raw_reward', 0.0))
                 except Exception:
                     pass
+                invalid_action_count += int(not bool(info.get('action_is_valid', True)))
+                ineffective_action_count += int(not bool(info.get('action_is_effective', True)))
                 turn_info.update(info) # NOTE: currently use last info for multi-action
                 executed_actions.append(action)
                 if done:
@@ -200,6 +210,8 @@ class EnvStateManager:
                 turn_info['raw_reward'] = float(raw_acc_reward)
             except Exception:
                 pass
+            turn_info['invalid_action_count'] = invalid_action_count
+            turn_info['ineffective_action_count'] = ineffective_action_count
             return acc_reward, turn_info, turn_done, executed_actions
 
         def _log_env_state(status, history, cur_obs, max_actions_per_traj, executed_actions, all_actions, acc_reward, turn_done, turn_info, env_input):
@@ -208,8 +220,8 @@ class EnvStateManager:
             status.rewards.append(acc_reward) # NOTE use turn-wise acc_reward
             actions_left = max_actions_per_traj - status.num_actions
             if turn_done:
-                status.terminated = True # TODO check terminated definition in gymnasium
-                status.truncated = not turn_info.get('success', False)
+                status.terminated = True
+                status.success = bool(turn_info.get('success', False))
             history = self._update_cache_history(history, next_state=obs, actions_left=actions_left, num_actions_info={
                 'actions': executed_actions, 'reward': acc_reward, 'info': turn_info,
                 'llm_response': env_input['llm_response'], 'llm_raw_response': env_input['llm_raw_response']
@@ -237,13 +249,15 @@ class EnvStateManager:
             if no_manager_action:
                 turn_info = dict(turn_info)
                 turn_info['manager_invalid_action'] = True
+                turn_info['action_is_valid'] = False
+                turn_info['action_is_effective'] = False
 
             status, history = _log_env_state(entry['status'], self.rollout_cache[env_id]['history'], entry['env'].render(), entry['max_actions_per_traj'], executed_actions, valid_actions, acc_reward, turn_done, turn_info, env_input)
             if no_manager_action and history:
                 history[-1]['manager_invalid_action'] = True
             if status.num_actions >= entry['max_actions_per_traj'] and not turn_done:
                 status.truncated = True
-                status.terminated = True
+                status.timeout = True
                 turn_done = True
 
             return {
@@ -297,8 +311,11 @@ class EnvStateManager:
         for entry, cache in zip(envs, rollout_cache):
             status = entry['status']
             env_metric = {
-                'success': float(status.terminated and (not status.truncated)),
+                'success': float(status.success),
                 'num_actions': status.num_actions,
+                'terminated': float(status.terminated),
+                'truncated': float(status.truncated),
+                'timeout': float(status.timeout),
             }
 
             try:

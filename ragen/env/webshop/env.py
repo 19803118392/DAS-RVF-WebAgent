@@ -11,7 +11,7 @@ import uuid
 
 # Define global constant for render instructions
 RENDER_INSTRUCTIONS = [
-    "We must buy a product within 10 actions. It doesn't have to match perfectly with description.",
+    "We must buy a product within the remaining action budget. It doesn't have to match perfectly with description.",
     "Search term should not include details like size, color.",
     "Never search for more than 2 times.",
     "Do not be too strict about the description, it's more important to buy one that is close enough within action limit.",
@@ -106,6 +106,12 @@ class WebShopEnv(BaseLanguageBasedEnv, WebAgentTextEnv):
         elif mode == "train":
             goal_idx = seed % (len(self.server.goals) - 1500) + 1500
         session = self._get_permuted_index(goal_idx) if session is None else session
+        self.current_env_seed = int(seed)
+        try:
+            self.current_task_id = int(session)
+        except (TypeError, ValueError):
+            self.current_task_id = str(session)
+        self.current_mode = mode
         obs, _ = WebAgentTextEnv.reset(self, session=session, instruction_text=instruction_text)
         self.prepare_render_cache(WebAgentTextEnv.get_instruction_text(self))
         return obs

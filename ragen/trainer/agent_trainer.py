@@ -3,6 +3,7 @@ FSDP PPO Trainer with Ray-based single controller.
 Adapted from the excellently written verl implementation.
 """
 
+import json
 import os
 import uuid
 import ray
@@ -253,6 +254,7 @@ class RayAgentTrainer(VerlRayPPOTrainer):
         self.base_variance = None
         self.consecutive_variances = collections.deque(maxlen=10)
         self.consecutive_empty_filtered_steps = 0
+        self.empty_filtered_steps_total = 0
         self.consecutive_low_success = collections.defaultdict(int)
         self.early_stopped = False
         self.early_stop_type = None
@@ -260,6 +262,45 @@ class RayAgentTrainer(VerlRayPPOTrainer):
         self.gradient_analysis_proxy = None
         self.gradient_analysis_rollout_filter = None
         self.gradient_analysis_config = None
+
+    @property
+    def _adaptive_filter_controller(self):
+        rollout_filter = getattr(self, "rollout_filter", None)
+        return getattr(rollout_filter, "adaptive_controller", None)
+
+    @staticmethod
+    def _adaptive_filter_state_path(checkpoint_dir: str) -> str:
+        return os.path.join(checkpoint_dir, "adaptive_filter_state.json")
+
+    def _resolve_resumed_checkpoint_dir(self) -> str:
+        resume_mode = self.config.trainer.get("resume_mode", "auto")
+        resume_from = self.config.trainer.get("resume_from_path", None)
+        if resume_mode == "resume_path" and resume_from:
+            checkpoint_dir = os.path.abspath(str(resume_from))
+            if os.path.basename(checkpoint_dir) in {"actor", "critic"}:
+                checkpoint_dir = os.path.dirname(checkpoint_dir)
+            return checkpoint_dir
+        return os.path.join(
+            self.config.trainer.default_local_dir, f"global_step_{self.global_steps}"
+        )
+
+    def _load_checkpoint(self):
+        super()._load_checkpoint()
+        controller = self._adaptive_filter_controller
+        if controller is None or self.global_steps == 0:
+            return
+
+        checkpoint_dir = self._resolve_resumed_checkpoint_dir()
+        state_path = self._adaptive_filter_state_path(checkpoint_dir)
+        if not os.path.isfile(state_path):
+            raise FileNotFoundError(
+                "adaptive resume requires a matching state sidecar, but it was not found: "
+                f"{state_path}"
+            )
+        with open(state_path, "r", encoding="utf-8") as state_file:
+            state = json.load(state_file)
+        controller.load_state_dict(state, expected_global_step=self.global_steps)
+        print(f"Loaded DAS-RVF state from {state_path}")
 
     def _early_stop_metric_key(self) -> str:
         stop_type = self.early_stop_type if self.early_stop_type else "unknown"
@@ -613,6 +654,7 @@ class RayAgentTrainer(VerlRayPPOTrainer):
             selection_eps=getattr(rollout_cfg, "rollout_filter_selection_eps", 0.01),
             bucket_count=getattr(rollout_cfg, "gradient_analysis_num_buckets", 6),
             bucket_mode=getattr(rollout_cfg, "gradient_analysis_bucket_mode", "quantile"),
+            adaptive_filter=getattr(rollout_cfg, "adaptive_filter", None),
         )
         if self.gradient_analysis_config is not None:
             analysis_rollout_cfg = self.gradient_analysis_config.actor_rollout_ref.rollout
@@ -633,6 +675,7 @@ class RayAgentTrainer(VerlRayPPOTrainer):
                 selection_eps=getattr(analysis_rollout_cfg, "rollout_filter_selection_eps", 0.01),
                 bucket_count=getattr(analysis_rollout_cfg, "gradient_analysis_num_buckets", 6),
                 bucket_mode=getattr(analysis_rollout_cfg, "gradient_analysis_bucket_mode", "quantile"),
+                adaptive_filter=getattr(analysis_rollout_cfg, "adaptive_filter", None),
             )
         else:
             self.gradient_analysis_rollout_filter = self.rollout_filter
@@ -860,7 +903,9 @@ class RayAgentTrainer(VerlRayPPOTrainer):
             prefilter_source_batch = deepcopy(batch)
             metrics["grad_analysis_prefilter/source_batch_size"] = raw_batch_size
 
-        batch, filter_metrics = self.gradient_analysis_rollout_filter.filter(batch)
+        batch, filter_metrics = self.gradient_analysis_rollout_filter.filter(
+            batch, global_step=self.global_steps
+        )
         metrics["grad_analysis/empty_after_filter"] = float(len(batch) == 0)
         for key, value in filter_metrics.items():
             if key.startswith("rollout/_"):
@@ -933,6 +978,17 @@ class RayAgentTrainer(VerlRayPPOTrainer):
             critic_local_path = os.path.join(local_global_step_folder, "critic")
             critic_remote_path = None if self.config.trainer.default_hdfs_dir is None else os.path.join(self.config.trainer.default_hdfs_dir, f"global_step_{self.global_steps}", "critic")
             self.critic_wg.save_checkpoint(critic_local_path, critic_remote_path, self.global_steps, max_ckpt_to_keep=max_critic_ckpt_to_keep)
+
+        controller = self._adaptive_filter_controller
+        if controller is not None:
+            os.makedirs(local_global_step_folder, exist_ok=True)
+            state_path = self._adaptive_filter_state_path(local_global_step_folder)
+            temporary_path = f"{state_path}.tmp"
+            with open(temporary_path, "w", encoding="utf-8") as state_file:
+                json.dump(controller.state_dict(), state_file, indent=2, sort_keys=True)
+                state_file.flush()
+                os.fsync(state_file.fileno())
+            os.replace(temporary_path, state_path)
 
         # latest checkpointed iteration tracker (for atomic usage)
         local_latest_checkpointed_iteration = os.path.join(self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt")
@@ -1077,7 +1133,9 @@ class RayAgentTrainer(VerlRayPPOTrainer):
 
                 with marked_timer("filter", timing_raw):
                     # Filter first, then adjust batch size
-                    batch, filter_metrics = self.rollout_filter.filter(batch)
+                    batch, filter_metrics = self.rollout_filter.filter(
+                        batch, global_step=self.global_steps
+                    )
 
                     reward_matrix = filter_metrics.pop("rollout/_reward_matrix", None)
                     group_reward_std = filter_metrics.pop("rollout/_group_reward_std", None)
@@ -1125,6 +1183,7 @@ class RayAgentTrainer(VerlRayPPOTrainer):
 
                 if len(batch) == 0:
                     self.consecutive_empty_filtered_steps += 1
+                    self.empty_filtered_steps_total += 1
                     empty_stop_steps = getattr(
                         self.config.actor_rollout_ref.rollout,
                         "rollout_filter_empty_stop_steps",
@@ -1137,6 +1196,7 @@ class RayAgentTrainer(VerlRayPPOTrainer):
                             "rollout/consecutive_empty_after_filter_steps": float(
                                 self.consecutive_empty_filtered_steps
                             ),
+                            "rollout/empty_updates_total": float(self.empty_filtered_steps_total),
                         }
                     )
 
@@ -1204,6 +1264,7 @@ class RayAgentTrainer(VerlRayPPOTrainer):
                     "train/rollout_attempts": attempts,
                     "rollout/empty_after_filter": 0.0,
                     "rollout/consecutive_empty_after_filter_steps": 0.0,
+                    "rollout/empty_updates_total": float(self.empty_filtered_steps_total),
                 })
                 metrics.update({"train/" + key: value for key, value in batch.meta_info["metrics"].items()})
 
@@ -1535,6 +1596,10 @@ class RayAgentTrainer(VerlRayPPOTrainer):
             })
             # add another timing metric: total time
             metrics.update({"timing_s/total": time.time() - self.start_time})
+            if torch.cuda.is_available():
+                metrics["system/driver_peak_memory_gb"] = (
+                    torch.cuda.max_memory_allocated() / (1024 ** 3)
+                )
             # TODO: make a canonical logger that supports various backend
             logger.log(data=metrics, step=self.global_steps)
 

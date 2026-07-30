@@ -6,7 +6,10 @@ hydra:
     - pkg://verl.trainer.config
 
 system:
-  CUDA_VISIBLE_DEVICES: "0,1,2,3"        # change to your GPU layout
+  CUDA_VISIBLE_DEVICES: "0"
+
+seed:
+  val: 123
 
 trainer:
   # Evaluation-only run (no training)
@@ -17,7 +20,7 @@ trainer:
   test_freq: 0
   logger: [console]                       # turn off W&B
   save_freq: -1                           # no checkpoints
-  experiment_name: webshop_10turns_eval   # ASCII only; keep concise
+  experiment_name: das_rvf_webshop_eval
 
   # Resume a pre-trained checkpoint to evaluate
   resume_mode: resume_path
@@ -28,8 +31,37 @@ use_critic: false                         # no critic during eval
 # Rollout / decoding behavior
 actor_rollout_ref:
   rollout:
-    do_sample: false                      # deterministic (greedy). For a stochastic pass, flip to true and set temperature/top_p elsewhere
+    val_kwargs:
+      do_sample: true
+      temperature: 0.5
+      top_p: 1.0
+      top_k: -1
+      seed: 2024
 
 # Evaluation horizon
 agent_proxy:
-  max_turn: 10                            # align with experiment_name; change to 12/18 if you want longer horizons
+  max_turn: 12
+
+es_manager:
+  val:
+    env_groups: 256
+    group_size: 1
+    env_configs:
+      tags: ["WebShop"]
+      n_groups: [256]
+
+evaluation:
+  max_turns: [12]
+
+output:
+  dir: artifacts/evaluation/raw
+  filename: val_rollouts.pkl
+  append_timestamp: false
+  keep_batch_keys: [rm_scores, loss_mask]
+  keep_non_tensor_keys: [task_ids, env_seeds, history, metrics]
+  keep_meta_info: true
+  business_jsonl:
+    enabled: true
+    method: fixed
+    checkpoint_step: 100
+    filename: "{method}_step{checkpoint_step}_seed{generation_seed}.jsonl"

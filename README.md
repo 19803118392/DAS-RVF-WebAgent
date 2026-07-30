@@ -21,6 +21,8 @@
 
 > **Looking for the V1 README?** Please take a look [here](docs/readme_v1.md).
 
+> **DAS-RVF WebAgent extension.** This workspace adds phase- and signal-aware dynamic reward-variance filtering, strict resume state, four WebShop experiments, business JSONL evaluation, paired bootstrap, and interview materials. Start with [docs/das_rvf/README.md](docs/das_rvf/README.md).
+
 ## News
 
 - **2026.3.12.** We are excited to release <font color="#DC143C">RAGEN-2</font>! We introduce a systematic study of reasoning collapse in agent RL and lightweight interventions for stable training. See the [<font color="#DC143C">v2 paper</font>](https://ragen-ai.github.io/v2).

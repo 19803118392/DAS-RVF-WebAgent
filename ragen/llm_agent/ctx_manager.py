@@ -1381,12 +1381,27 @@ class ContextManager:
                 if result.non_tensor_batch is None:
                     result.non_tensor_batch = {}
 
+                # Preserve stable business-evaluation identifiers. Full-context
+                # mode has one row per environment; turn-level modes use
+                # episode_ids to map rows back to the originating task.
+                episode_indices = result.non_tensor_batch.get("episode_ids")
+                if episode_indices is None:
+                    episode_indices = np.arange(len(env_outputs), dtype=int)
+                result.non_tensor_batch["task_ids"] = np.array(
+                    [env_outputs[int(i)].get("task_id") for i in episode_indices],
+                    dtype=object,
+                )
+                result.non_tensor_batch["env_seeds"] = np.array(
+                    [env_outputs[int(i)].get("env_seed") for i in episode_indices],
+                    dtype=object,
+                )
+
                 result.non_tensor_batch["history"] = np.array(
-                    [env_output.get("history", []) for env_output in env_outputs],
+                    [env_outputs[int(i)].get("history", []) for i in episode_indices],
                     dtype=object
                 )
                 result.non_tensor_batch["metrics"] = np.array(
-                    [env_output.get("metrics", {}) for env_output in env_outputs],
+                    [env_outputs[int(i)].get("metrics", {}) for i in episode_indices],
                     dtype=object
                 )
 

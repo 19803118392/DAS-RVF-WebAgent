@@ -65,6 +65,15 @@ actor_rollout_ref:
     rollout_filter_selection_eps: 0.01 # linear top_p uses threshold = top_p * sum(scores) - eps
     rollout_filter_empty_stop_steps: 5 # early stop after this many consecutive training steps with 0 kept samples
     rollout_filter_metric: reward_variance
+    adaptive_filter:
+      enabled: false
+      mode: signal # anneal | signal
+      min_value: 0.80
+      max_value: 0.98
+      warmup_steps: 10
+      anneal_end_step: 60
+      ema_decay: 0.90
+      eps: 1.0e-8
     gradient_analysis_num_buckets: 6
     gradient_analysis_bucket_mode: quantile
     enforce_eager: True #  for small models, set both enforce_eager and free_cache_engine to False to make rollout faster
@@ -72,6 +81,7 @@ actor_rollout_ref:
     val_kwargs:
       do_sample: True
       temperature: 0.5
+      seed: null # generation seed; independent from WebShop environment seed
 
 critic:
   ppo_mini_batch_size: ${ppo_mini_batch_size} # by default, ppo_mini_batch_size = train_batch_size / 4

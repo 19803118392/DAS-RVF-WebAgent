@@ -46,6 +46,7 @@ class VllmWrapperWg: # Thi is a developing class for eval and test
 		temperature = _get_rollout_val_kwarg(ro_config, "temperature", default=1.0)
 		top_p = _get_rollout_val_kwarg(ro_config, "top_p", default=1.0)
 		top_k = _get_rollout_val_kwarg(ro_config, "top_k", default=-1)
+		generation_seed = _get_rollout_val_kwarg(ro_config, "seed", default=None)
 		log_stats_interval = getattr(ro_config, "log_stats_interval", None)
 		llm_kwargs = dict(
             enable_sleep_mode=True,
@@ -70,13 +71,15 @@ class VllmWrapperWg: # Thi is a developing class for eval and test
 			**llm_kwargs,
 		)
 		print("LLM initialized")
-		self.sampling_params = SamplingParams(
+		sampling_kwargs = dict(
 			max_tokens=ro_config.response_length,
 			temperature=temperature,
 			top_p=top_p,
 			top_k=top_k,
-			# min_p=0.1,
 		)
+		if generation_seed is not None:
+			sampling_kwargs["seed"] = int(generation_seed)
+		self.sampling_params = SamplingParams(**sampling_kwargs)
 
 	def generate_sequences(self, lm_inputs: DataProto):
 		"""
@@ -376,6 +379,11 @@ def run_single(config, tokenizer=None, actor_wg=None, proxy=None):
 			val=True
 		)
 	end_time = time.time()
+	rollouts.meta_info = dict(rollouts.meta_info or {})
+	rollouts.meta_info["eval_wall_time_s"] = end_time - start_time
+	rollouts.meta_info["generation_seed"] = _get_rollout_val_kwarg(
+		config.actor_rollout_ref.rollout, "seed", default=None
+	)
 	print(f'rollout time: {end_time - start_time} seconds')
 	rm_scores = rollouts.batch["rm_scores"]
 	metrics = rollouts.meta_info.get("metrics", {})
@@ -392,6 +400,30 @@ def run_single(config, tokenizer=None, actor_wg=None, proxy=None):
 	filtered_rollouts = _maybe_filter_rollouts(rollouts, output_cfg)
 	filtered_rollouts.save_to_disk(save_path)
 	print(f'save validation results to {save_path}. To visualize, run: python scripts/visualize.py --rollout_path {save_path}')
+	if output_cfg and output_cfg.get("business_jsonl", {}).get("enabled", False):
+		from ragen.evaluation.webshop_business import export_rollouts_jsonl
+
+		business_cfg = output_cfg["business_jsonl"]
+		generation_seed = _get_rollout_val_kwarg(
+			config.actor_rollout_ref.rollout, "seed", default=None
+		)
+		if generation_seed is None:
+			raise ValueError("business JSONL export requires rollout.val_kwargs.seed")
+		jsonl_name = business_cfg.get("filename", "webshop_eval.jsonl").format(
+			method=business_cfg["method"],
+			checkpoint_step=int(business_cfg["checkpoint_step"]),
+			generation_seed=int(generation_seed),
+			max_turn=int(config.agent_proxy.max_turn),
+		)
+		jsonl_path = os.path.join(os.path.dirname(save_path), jsonl_name)
+		export_rollouts_jsonl(
+			rollouts,
+			jsonl_path,
+			method=business_cfg["method"],
+			checkpoint_step=int(business_cfg["checkpoint_step"]),
+			generation_seed=int(generation_seed),
+		)
+		print(f"saved business evaluation JSONL to {jsonl_path}")
 
 	log_metrics = {"avg_reward": avg_reward}
 	for k, v in metrics.items():
@@ -412,18 +444,23 @@ def main(config):
 	os.environ["CUDA_VISIBLE_DEVICES"] = str(config.system.CUDA_VISIBLE_DEVICES)
 	project_name = OmegaConf.select(config, "trainer.project_name", default="ragen_eval")
 	experiment_name = OmegaConf.select(config, "trainer.experiment_name", default="webshop_eval")
-	run_name = f"{experiment_name}_max_turn_sweep"
+	configured_turns = OmegaConf.select(config, "evaluation.max_turns", default=None)
+	max_turns = list(configured_turns) if configured_turns is not None else list(range(3, 11))
+	run_name = f"{experiment_name}_max_turns_{'-'.join(str(turn) for turn in max_turns)}"
 	_maybe_override_model_path(config)
-	wandb.init(
-		project=project_name,
-		name=run_name,
-		config=OmegaConf.to_container(config, resolve=True)
-	)
+	logger_backends = OmegaConf.select(config, "trainer.logger", default=[])
+	use_wandb = "wandb" in logger_backends
+	if use_wandb:
+		wandb.init(
+			project=project_name,
+			name=run_name,
+			config=OmegaConf.to_container(config, resolve=True)
+		)
 	tokenizer = AutoTokenizer.from_pretrained(config.actor_rollout_ref.model.path)
 	actor_wg = VllmWrapperWg(config, tokenizer)
 	proxy = LLMAgentProxy(config, actor_wg, tokenizer)
 	try:
-		for max_turn in range(3,11):
+		for max_turn in max_turns:
 			with open_dict(config.agent_proxy):
 				config.agent_proxy.max_turn = max_turn
 			
@@ -436,11 +473,13 @@ def main(config):
 			proxy.val_es_manager.rollout_cache = None
 			print(f'===== Evaluating max_turn={max_turn} =====')
 			log_metrics = run_single(config, tokenizer=tokenizer, actor_wg=actor_wg, proxy=proxy)
-			wandb.log({"max_turn": max_turn, **log_metrics})
+			if use_wandb:
+				wandb.log({"max_turn": max_turn, **log_metrics})
 	finally:
 		if hasattr(actor_wg, 'shutdown'):
 			actor_wg.shutdown()
-		wandb.finish()
+		if use_wandb:
+			wandb.finish()
 
 
 

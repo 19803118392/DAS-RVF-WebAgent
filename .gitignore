@@ -123,3 +123,4 @@ log/
 # Search data (large files)
 search_data/
 agent_chats/
+artifacts/

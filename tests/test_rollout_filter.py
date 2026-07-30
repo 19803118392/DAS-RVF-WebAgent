@@ -24,11 +24,155 @@ except Exception:
 
 
 from ragen.trainer.rollout_filter import (
+    AdaptiveKeepMassConfig,
+    AdaptiveKeepMassController,
     RolloutFilterConfig,
     RewardRolloutFilter,
     EntropyRolloutFilter,
     build_rollout_filter,
 )
+
+
+def _make_reward_matrix_batch(rewards):
+    rewards = torch.as_tensor(rewards, dtype=torch.float32)
+    total = rewards.numel()
+    batch = TensorDict(
+        {
+            "original_rm_scores": rewards.reshape(total, 1),
+            "loss_mask": torch.ones(total, 1),
+        },
+        batch_size=[total],
+    )
+    return DataProto(
+        batch=batch,
+        non_tensor_batch={"uids": np.arange(total)},
+        meta_info={},
+    )
+
+
+def test_adaptive_phase_cap_warmup_and_endpoints():
+    controller = AdaptiveKeepMassController(
+        AdaptiveKeepMassConfig(warmup_steps=10, anneal_end_step=60)
+    )
+
+    assert controller.phase_cap(1) == pytest.approx(0.98)
+    assert controller.phase_cap(10) == pytest.approx(0.98)
+    assert controller.phase_cap(35) == pytest.approx(0.89)
+    assert controller.phase_cap(60) == pytest.approx(0.80)
+    assert controller.phase_cap(100) == pytest.approx(0.80)
+
+
+def test_adaptive_signal_support_concentrated_vs_distributed():
+    config = AdaptiveKeepMassConfig(
+        warmup_steps=1,
+        anneal_end_step=11,
+        ema_decay=0.0,
+    )
+    concentrated = AdaptiveKeepMassController(config)
+    distributed = AdaptiveKeepMassController(config)
+
+    concentrated_result = concentrated.update(torch.tensor([1.0, 0.0, 0.0, 0.0]), 2)
+    distributed_result = distributed.update(torch.ones(4), 2)
+
+    assert concentrated_result["support"] == pytest.approx(0.25)
+    assert distributed_result["support"] == pytest.approx(1.0)
+    assert concentrated_result["top_p"] < distributed_result["top_p"]
+
+
+def test_adaptive_warmup_collects_ema_but_uses_max_top_p():
+    controller = AdaptiveKeepMassController(
+        AdaptiveKeepMassConfig(warmup_steps=10, ema_decay=0.5)
+    )
+    result = controller.update(torch.ones(8), 1)
+
+    assert result["top_p"] == pytest.approx(0.98)
+    assert result["ema_support"] == pytest.approx(0.5)
+    assert controller.valid_signal_batches == 1
+
+
+def test_adaptive_all_zero_batch_keeps_nothing_and_does_not_update_ema():
+    rollout_filter = RewardRolloutFilter(
+        RolloutFilterConfig(
+            value=0.98,
+            filter_type="largest",
+            num_groups=2,
+            group_size=2,
+            include_zero=False,
+            adaptive_filter=AdaptiveKeepMassConfig(enabled=True),
+        )
+    )
+    batch = _make_reward_matrix_batch([[0.0, 0.0], [1.0, 1.0]])
+
+    filtered, metrics = rollout_filter.filter(batch, global_step=1)
+
+    assert filtered.batch["original_rm_scores"].shape[0] == 0
+    assert metrics["rollout/filter_kept_count"].item() == 0
+    assert metrics["rollout/zero_variance_group_ratio"].item() == pytest.approx(1.0)
+    assert rollout_filter.adaptive_controller.ema_support == 0.0
+    assert rollout_filter.adaptive_controller.zero_variance_batches == 1
+
+
+def test_adaptive_requires_global_step():
+    rollout_filter = RewardRolloutFilter(
+        RolloutFilterConfig(
+            value=0.98,
+            filter_type="largest",
+            num_groups=2,
+            group_size=2,
+            adaptive_filter=AdaptiveKeepMassConfig(enabled=True),
+        )
+    )
+
+    with pytest.raises(ValueError, match="global_step is required"):
+        rollout_filter.filter(_make_reward_matrix_batch([[0.0, 1.0], [0.0, 2.0]]))
+
+
+def test_adaptive_disabled_is_exactly_compatible():
+    common = dict(
+        value=0.9,
+        filter_type="largest",
+        num_groups=3,
+        group_size=2,
+        include_zero=False,
+    )
+    original = RewardRolloutFilter(RolloutFilterConfig(**common))
+    disabled = RewardRolloutFilter(
+        RolloutFilterConfig(
+            **common,
+            adaptive_filter=AdaptiveKeepMassConfig(enabled=False),
+        )
+    )
+    rewards = [[0.0, 4.0], [1.0, 2.0], [3.0, 3.0]]
+
+    original_batch, original_metrics = original.filter(_make_reward_matrix_batch(rewards))
+    disabled_batch, disabled_metrics = disabled.filter(
+        _make_reward_matrix_batch(rewards), global_step=999
+    )
+
+    assert torch.equal(
+        original_batch.batch["original_rm_scores"],
+        disabled_batch.batch["original_rm_scores"],
+    )
+    assert original_metrics.keys() == disabled_metrics.keys()
+    for key in original_metrics:
+        assert torch.equal(original_metrics[key], disabled_metrics[key]), key
+
+
+def test_adaptive_state_round_trip_and_step_validation():
+    source = AdaptiveKeepMassController(
+        AdaptiveKeepMassConfig(ema_decay=0.5)
+    )
+    source.update(torch.tensor([1.0, 2.0, 3.0]), global_step=20)
+    state = source.state_dict()
+
+    restored = AdaptiveKeepMassController(
+        AdaptiveKeepMassConfig(ema_decay=0.5)
+    )
+    restored.load_state_dict(state, expected_global_step=20)
+    assert restored.state_dict() == state
+
+    with pytest.raises(ValueError, match="mismatch"):
+        restored.load_state_dict(state, expected_global_step=21)
 
 
 def _make_top_p_filter(

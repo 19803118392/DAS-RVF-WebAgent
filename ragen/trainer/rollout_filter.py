@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -26,6 +26,148 @@ class RolloutFilterConfig:
     selection_eps: float = 0.01
     bucket_count: int = 6
     bucket_mode: str = "quantile"
+    adaptive_filter: Optional["AdaptiveKeepMassConfig"] = None
+
+
+@dataclass
+class AdaptiveKeepMassConfig:
+    """Configuration for phase- and signal-aware keep-mass control."""
+
+    enabled: bool = False
+    mode: str = "signal"
+    min_value: float = 0.80
+    max_value: float = 0.98
+    warmup_steps: int = 10
+    anneal_end_step: int = 60
+    ema_decay: float = 0.90
+    eps: float = 1.0e-8
+
+    def validate(self) -> None:
+        if self.mode not in {"anneal", "signal"}:
+            raise ValueError("adaptive_filter.mode must be one of {'anneal', 'signal'}")
+        if not 0.0 <= self.min_value <= self.max_value <= 1.0:
+            raise ValueError("adaptive keep-mass values must satisfy 0 <= min_value <= max_value <= 1")
+        if self.warmup_steps < 0:
+            raise ValueError("adaptive_filter.warmup_steps must be non-negative")
+        if self.anneal_end_step <= self.warmup_steps:
+            raise ValueError("adaptive_filter.anneal_end_step must be greater than warmup_steps")
+        if not 0.0 <= self.ema_decay < 1.0:
+            raise ValueError("adaptive_filter.ema_decay must satisfy 0 <= ema_decay < 1")
+        if self.eps <= 0.0:
+            raise ValueError("adaptive_filter.eps must be positive")
+
+
+class AdaptiveKeepMassController:
+    """Stateful controller for DAS-RVF's per-step top-p keep mass."""
+
+    STATE_VERSION = 1
+
+    def __init__(self, config: AdaptiveKeepMassConfig):
+        config.validate()
+        self.config = config
+        self.ema_support = 0.0
+        self.last_top_p = config.max_value
+        self.last_global_step = 0
+        self.valid_signal_batches = 0
+        self.zero_variance_batches = 0
+
+    def phase_cap(self, global_step: int) -> float:
+        if global_step <= 0:
+            raise ValueError("global_step must be a positive integer")
+        if global_step <= self.config.warmup_steps:
+            return self.config.max_value
+        if global_step >= self.config.anneal_end_step:
+            return self.config.min_value
+        progress = (global_step - self.config.warmup_steps) / (
+            self.config.anneal_end_step - self.config.warmup_steps
+        )
+        return self.config.max_value + progress * (
+            self.config.min_value - self.config.max_value
+        )
+
+    def update(self, variances: torch.Tensor, global_step: int) -> Dict[str, float | bool]:
+        if global_step <= 0:
+            raise ValueError("global_step must be a positive integer")
+        if self.last_global_step and global_step < self.last_global_step:
+            raise ValueError(
+                f"global_step moved backwards: last={self.last_global_step}, current={global_step}"
+            )
+
+        values = variances.detach().float()
+        if not torch.isfinite(values).all():
+            raise ValueError("adaptive reward variances contain NaN or Inf")
+        variance_sum = float(values.sum().item())
+        all_zero = not bool(torch.any(values > 0).item())
+        support = 0.0
+        if all_zero:
+            self.zero_variance_batches += 1
+        else:
+            numerator = variance_sum * variance_sum
+            denominator = values.numel() * float(values.square().sum().item()) + self.config.eps
+            support = numerator / denominator
+            support = min(max(support, 0.0), 1.0)
+            self.ema_support = (
+                self.config.ema_decay * self.ema_support
+                + (1.0 - self.config.ema_decay) * support
+            )
+            self.valid_signal_batches += 1
+
+        cap = self.phase_cap(global_step)
+        if global_step <= self.config.warmup_steps or self.config.mode == "anneal":
+            top_p = cap
+        else:
+            top_p = self.config.min_value + (cap - self.config.min_value) * self.ema_support
+
+        self.last_top_p = min(max(top_p, self.config.min_value), self.config.max_value)
+        self.last_global_step = global_step
+        return {
+            "top_p": self.last_top_p,
+            "phase_cap": cap,
+            "support": support,
+            "ema_support": self.ema_support,
+            "all_zero": all_zero,
+        }
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "version": self.STATE_VERSION,
+            "global_step": self.last_global_step,
+            "ema_support": self.ema_support,
+            "last_top_p": self.last_top_p,
+            "valid_signal_batches": self.valid_signal_batches,
+            "zero_variance_batches": self.zero_variance_batches,
+        }
+
+    def load_state_dict(self, state: Dict[str, Any], expected_global_step: int) -> None:
+        required = set(self.state_dict())
+        missing = required.difference(state)
+        if missing:
+            raise ValueError(f"adaptive filter state is missing fields: {sorted(missing)}")
+        if int(state["version"]) != self.STATE_VERSION:
+            raise ValueError(
+                f"unsupported adaptive filter state version: {state['version']}"
+            )
+        saved_step = int(state["global_step"])
+        if saved_step != int(expected_global_step):
+            raise ValueError(
+                "adaptive filter checkpoint/global-step mismatch: "
+                f"state={saved_step}, trainer={expected_global_step}"
+            )
+        ema_support = float(state["ema_support"])
+        last_top_p = float(state["last_top_p"])
+        valid_signal_batches = int(state["valid_signal_batches"])
+        zero_variance_batches = int(state["zero_variance_batches"])
+        if not 0.0 <= ema_support <= 1.0:
+            raise ValueError(f"invalid ema_support in adaptive state: {ema_support}")
+        if not self.config.min_value <= last_top_p <= self.config.max_value:
+            raise ValueError(f"invalid last_top_p in adaptive state: {last_top_p}")
+        if valid_signal_batches < 0 or zero_variance_batches < 0:
+            raise ValueError("adaptive state counters must be non-negative")
+        self.ema_support = ema_support
+        self.last_top_p = last_top_p
+        self.last_global_step = saved_step
+        self.valid_signal_batches = valid_signal_batches
+        self.zero_variance_batches = zero_variance_batches
 
 
 class RolloutFilter:
@@ -33,8 +175,13 @@ class RolloutFilter:
 
     def __init__(self, config: RolloutFilterConfig):
         self.config = config
+        self.adaptive_controller: Optional[AdaptiveKeepMassController] = None
+        if config.adaptive_filter is not None and config.adaptive_filter.enabled:
+            self.adaptive_controller = AdaptiveKeepMassController(config.adaptive_filter)
 
-    def filter(self, batch: DataProto) -> Tuple[DataProto, Dict[str, torch.Tensor]]:
+    def filter(
+        self, batch: DataProto, global_step: Optional[int] = None
+    ) -> Tuple[DataProto, Dict[str, torch.Tensor]]:
         raise NotImplementedError
 
     @property
@@ -65,10 +212,14 @@ class RolloutFilter:
     def bucket_mode(self) -> str:
         return self.config.bucket_mode
 
-    def _select_top_groups(self, scores: torch.Tensor) -> torch.Tensor:
+    def _select_top_groups(
+        self, scores: torch.Tensor, value: Optional[float] = None
+    ) -> torch.Tensor:
         # Convert to float for safety with epsilon
         scores = scores.float()
         indices = torch.arange(self.num_groups, device=scores.device)
+
+        selection_value = self.value if value is None else value
 
         # Handle zero exclusion
         if not self.config.include_zero:
@@ -84,7 +235,7 @@ class RolloutFilter:
         # Regular ratio logic
         # Strategy dispatch
         if self.strategy == "top_p":
-            if self.value >= 1.0:
+            if selection_value >= 1.0:
                 return indices
 
             # Nucleus-like filtering with two score aggregation modes.
@@ -98,7 +249,7 @@ class RolloutFilter:
                 probs = torch.softmax(logits, dim=0)
                 sorted_probs, sorted_indices = torch.sort(probs, descending=True)
                 cumulative_probs = torch.cumsum(sorted_probs, dim=0)
-                cutoff_index = torch.searchsorted(cumulative_probs, self.value).item()
+                cutoff_index = torch.searchsorted(cumulative_probs, selection_value).item()
                 k = cutoff_index + 1
                 k = min(k, indices.numel())
                 top_groups_local_indices = sorted_indices[:k]
@@ -112,7 +263,7 @@ class RolloutFilter:
                 else:
                     raise ValueError(f"Invalid rollout filter type: {self.filter_type}")
 
-                threshold = self.value * scores.sum() - self.config.selection_eps
+                threshold = selection_value * scores.sum() - self.config.selection_eps
                 cumulative_score = 0.0
                 selected_count = 0
 
@@ -136,7 +287,7 @@ class RolloutFilter:
 
         elif self.strategy == "top_k":
             # top-k: choose top k fraction of the groups
-            k = int(self.config.value * self.num_groups)
+            k = int(selection_value * self.num_groups)
             k = min(k, indices.numel())
             k = max(k, 1) # Ensure at least 1
             
@@ -150,7 +301,7 @@ class RolloutFilter:
             return indices[top_groups_local_indices]
 
         elif self.strategy == "top_k_abs":
-            k = int(self.config.value)
+            k = int(selection_value)
             k = min(k, indices.numel())
             k = max(k, 1) # Ensure at least 1
             
@@ -166,13 +317,13 @@ class RolloutFilter:
         elif self.strategy == "min_p":
             if self.filter_type == "largest":
                 max_score = scores.max()
-                threshold = max_score * self.config.value
+                threshold = max_score * selection_value
                 mask = scores >= (threshold - 1e-10)
             elif self.filter_type == "smallest":
                 min_score = scores.min()
                 # For smallest, we keep groups whose score is "close enough" to the minimum.
                 # If value=0.5 and min=0.1, threshold=0.2. We keep scores <= 0.2.
-                threshold = min_score / (self.config.value + 1e-10)
+                threshold = min_score / (selection_value + 1e-10)
                 mask = scores <= (threshold + 1e-10)
             else:
                 raise ValueError(f"Invalid rollout filter type: {self.filter_type}")
@@ -248,7 +399,9 @@ class LengthRolloutFilter(RolloutFilter):
                 f"LengthRolloutFilter only supports metrics {self._METRIC_OPTIONS}, got {config.metric}"
             )
 
-    def filter(self, batch: DataProto) -> Tuple[DataProto, Dict[str, torch.Tensor]]:
+    def filter(
+        self, batch: DataProto, global_step: Optional[int] = None
+    ) -> Tuple[DataProto, Dict[str, torch.Tensor]]:
         num_groups = self.num_groups
         response_mask = batch.batch.get("response_mask")
         if response_mask is None:
@@ -364,7 +517,9 @@ class RewardRolloutFilter(RolloutFilter):
             return in_group_sum
         return in_group_std
 
-    def filter(self, batch: DataProto) -> Tuple[DataProto, Dict[str, torch.Tensor]]:
+    def filter(
+        self, batch: DataProto, global_step: Optional[int] = None
+    ) -> Tuple[DataProto, Dict[str, torch.Tensor]]:
         num_groups = self.num_groups
 
         # Check if this is turn-level mode (single_turn/limited_multi_turn, indicated by episode_ids)
@@ -425,13 +580,28 @@ class RewardRolloutFilter(RolloutFilter):
             else:
                 group_ids_for_metrics = torch.arange(num_groups, device=rm_scores.device)
 
+        # Keep the upstream std-based ordering for fixed filtering. DAS-RVF uses
+        # population variance only for signal support, as defined in the method.
         in_group_std = rm_scores.std(dim=-1)
+        in_group_variance = rm_scores.var(dim=-1, unbiased=False)
         in_group_max = rm_scores.max(dim=-1).values
         in_group_mean = rm_scores.mean(dim=-1)
         in_group_sum = rm_scores.sum(dim=-1)
 
         selection_scores = self._selection_scores(in_group_std, in_group_mean, in_group_sum)
-        top_groups = self._select_top_groups(selection_scores)
+        adaptive_values: Optional[Dict[str, float | bool]] = None
+        if self.adaptive_controller is not None:
+            if global_step is None:
+                raise ValueError("global_step is required when adaptive_filter.enabled=true")
+            adaptive_values = self.adaptive_controller.update(in_group_variance, global_step)
+            if adaptive_values["all_zero"]:
+                top_groups = torch.empty(0, dtype=torch.long, device=selection_scores.device)
+            else:
+                top_groups = self._select_top_groups(
+                    selection_scores, value=float(adaptive_values["top_p"])
+                )
+        else:
+            top_groups = self._select_top_groups(selection_scores)
 
         metrics = self._build_base_metrics(in_group_std, in_group_max, in_group_mean, top_groups)
         metrics.update(
@@ -450,12 +620,35 @@ class RewardRolloutFilter(RolloutFilter):
             }
         )
 
+        if adaptive_values is not None:
+            zero_ratio = (in_group_variance <= self.adaptive_controller.config.eps).float().mean()
+            metrics.update(
+                {
+                    "rollout/adaptive_top_p": torch.tensor(float(adaptive_values["top_p"])),
+                    "rollout/adaptive_phase_cap": torch.tensor(float(adaptive_values["phase_cap"])),
+                    "rollout/signal_support": torch.tensor(float(adaptive_values["support"])),
+                    "rollout/signal_support_ema": torch.tensor(float(adaptive_values["ema_support"])),
+                    "rollout/zero_variance_group_ratio": zero_ratio,
+                    "rollout/zero_variance_batches": torch.tensor(
+                        float(self.adaptive_controller.zero_variance_batches)
+                    ),
+                    "rollout/valid_signal_batches": torch.tensor(
+                        float(self.adaptive_controller.valid_signal_batches)
+                    ),
+                }
+            )
+
         metrics["rollout/_reward_matrix"] = rm_scores.detach().cpu()
         metrics["rollout/_group_reward_std"] = in_group_std.detach().cpu()
         metrics["rollout/_group_ids"] = group_ids_for_metrics.detach().cpu()
         metrics["rollout/_selected_group_ids"] = group_ids_for_metrics[top_groups].detach().cpu()
 
-        if self.strategy == "top_p" and self.config.value >= 1 and self.config.include_zero:
+        if (
+            self.adaptive_controller is None
+            and self.strategy == "top_p"
+            and self.config.value >= 1
+            and self.config.include_zero
+        ):
             # Attach reward std to batch even if not filtering
             reward_std_per_sample = in_group_std.unsqueeze(1).expand(-1, group_size).reshape(-1)
             batch.batch["reward_std"] = reward_std_per_sample
@@ -652,7 +845,9 @@ class EntropyRolloutFilter(RolloutFilter):
             return in_group_mean
         return in_group_std
 
-    def filter(self, batch: DataProto) -> Tuple[DataProto, Dict[str, torch.Tensor]]:
+    def filter(
+        self, batch: DataProto, global_step: Optional[int] = None
+    ) -> Tuple[DataProto, Dict[str, torch.Tensor]]:
         num_groups = self.num_groups
 
         if "entropys" not in batch.batch:
@@ -778,12 +973,20 @@ def build_rollout_filter(
     selection_eps: float = 0.01,
     bucket_count: int = 6,
     bucket_mode: str = "quantile",
+    adaptive_filter: Optional[Any] = None,
 ) -> RolloutFilter:
     metric = (metric or "reward_variance").lower()
     metric = {
         "reward_std": "reward_variance",
         "entropy_std": "entropy_variance",
     }.get(metric, metric)
+
+    adaptive_config = None
+    if adaptive_filter is not None:
+        if isinstance(adaptive_filter, AdaptiveKeepMassConfig):
+            adaptive_config = adaptive_filter
+        else:
+            adaptive_config = AdaptiveKeepMassConfig(**dict(adaptive_filter))
 
     config = RolloutFilterConfig(
         value=value,
@@ -797,7 +1000,14 @@ def build_rollout_filter(
         selection_eps=selection_eps,
         bucket_count=bucket_count,
         bucket_mode=bucket_mode,
+        adaptive_filter=adaptive_config,
     )
+
+    if adaptive_config is not None and adaptive_config.enabled:
+        if metric != "reward_variance":
+            raise ValueError("adaptive filtering is only supported for metric=reward_variance")
+        if strategy != "top_p":
+            raise ValueError("adaptive filtering requires rollout_filter_strategy=top_p")
 
     if metric == "length":
         return LengthRolloutFilter(config)
