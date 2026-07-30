@@ -12,10 +12,12 @@ PROFILE="${DAS_RVF_MEMORY_PROFILE:-80gb}"
 case "$PROFILE" in
     80gb)
         NUM_GROUPS=8
+        DAS_RVF_LORA_RANK="${DAS_RVF_LORA_RANK:-0}"
         GROUP_SIZE=16
         ;;
     48gb|40gb)
         NUM_GROUPS=4
+        DAS_RVF_LORA_RANK="${DAS_RVF_LORA_RANK:-32}"
         GROUP_SIZE=8
         ;;
     *)
@@ -23,6 +25,12 @@ case "$PROFILE" in
         exit 2
         ;;
 esac
+export DAS_RVF_LORA_RANK
+
+if [ "$STAGE" = "smoke" ]; then
+    NUM_GROUPS="${DAS_RVF_SMOKE_NUM_GROUPS:-4}"
+    GROUP_SIZE="${DAS_RVF_SMOKE_GROUP_SIZE:-4}"
+fi
 
 COMMON=(
     --combos 2
@@ -50,6 +58,15 @@ case "$STAGE" in
         ;;
     smoke)
         bash scripts/das_rvf/preflight.sh
+        export DAS_RVF_VAL_ENV_GROUPS="${DAS_RVF_SMOKE_VAL_ENV_GROUPS:-16}"
+        export DAS_RVF_VAL_BEFORE_TRAIN="${DAS_RVF_SMOKE_VAL_BEFORE_TRAIN:-False}"
+        export DAS_RVF_MAX_ACTIONS_PER_TRAJ="${DAS_RVF_SMOKE_MAX_ACTIONS_PER_TRAJ:-2}"
+        export DAS_RVF_ROLLOUT_RESPONSE_LENGTH="${DAS_RVF_SMOKE_RESPONSE_LENGTH:-100}"
+        export DAS_RVF_MAX_TOKENS_PER_ACTION="${DAS_RVF_SMOKE_MAX_TOKENS_PER_ACTION:-100}"
+        export DAS_RVF_PPO_MINI_BATCH_SIZE="${DAS_RVF_SMOKE_PPO_MINI_BATCH_SIZE:-4}"
+        export DAS_RVF_COLLAPSE_FIRST_TURN_ENABLED=false
+        export DAS_RVF_COLLAPSE_MULTI_TURN_ENABLED=false
+        export DAS_RVF_TRAINER_LOGGER="${DAS_RVF_SMOKE_TRAINER_LOGGER:-['console']}"
         run_stage 5 5 nofilter,fixed,anneal,adaptive das_rvf_smoke
         ;;
     pilot)

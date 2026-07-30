@@ -10,11 +10,12 @@ if ! git merge-base --is-ancestor "$EXPECTED_COMMIT" HEAD; then
 fi
 
 if [ "${DAS_RVF_SKIP_BASE_SETUP:-0}" != "1" ]; then
-    bash scripts/setup_ragen_old.sh
+    bash scripts/setup_ragen.sh
 fi
 
 eval "$(conda shell.bash hook)"
 conda activate ragen
+python -m pip install pytest
 bash scripts/setup_webshop.sh
 
 python -m pytest \

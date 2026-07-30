@@ -3,9 +3,9 @@
 ## 环境冻结
 
 - RAGEN commit：`20daedc47558e000f7de912b060646bf2e8026bd`
-- GPU 型号/数量：`[preflight 实测]`
-- CUDA / Driver / PyTorch / vLLM：`[environment.lock.txt]`
-- rollout shape：`8×16` 或 `4×8`，二者不得混表
+- GPU 型号/数量：`1× NVIDIA GeForce RTX 4090（49140 MiB）`
+- CUDA / Driver / PyTorch / vLLM：`CUDA 12.8 / 595.71.05 / 2.8.0+cu128 / 0.11.0`
+- rollout shape：本机 smoke 为 LoRA-32 `4×4`；48GB pilot/full 为 `4×8`；80GB full-FT 为 `8×16`，不得混表
 - 训练 seed：42（单 seed 限制）
 - 评测任务：固定 256 个 WebShop val tasks
 - generation seeds：2024、2025、2026
@@ -14,12 +14,26 @@
 
 | 检查 | 证据 | 结论 |
 |---|---|---|
-| 四模式 5-step smoke | `[日志路径]` | `[PASS/FAIL]` |
+| 四模式 5-step smoke | `logs/das_rvf_smoke/*-4x4-lora32-linear.log` 与四个 `global_step_5` | PASS（2026-07-30） |
 | Fixed 20-step pilot | `[日志路径]` | `[PASS/FAIL]` |
 | DAS-RVF 5→20 恢复 | `[sidecar 和日志]` | `[PASS/FAIL]` |
-| OOM / NaN / Inf | `[training_report]` | `[PASS/FAIL]` |
+| OOM / NaN / Inf | 四份 LoRA-32 smoke 日志关键词核验 | PASS（仅 smoke 范围） |
 | 峰值显存余量 | `[实测 GiB]` | `[PASS/FAIL]` |
 | 动态指标公式抽查 | `[step/手算]` | `[PASS/FAIL]` |
+| 项目目标 pytest | 安装脚本定义的 4 个测试文件 | PASS（40/40） |
+
+## 本机 smoke 记录（2026-07-30）
+
+配置：Qwen2.5-3B-Instruct、GRPO、LoRA rank 32、`4×4` rollout、5 steps、单张 RTX 4090。
+
+| 模式 | 训练时间 | 验证时间 | 总计时 | 结果 |
+|---|---:|---:|---:|---|
+| No Filter | 230.49s | 25.12s | 317.70s | success / step-5 checkpoint |
+| Fixed | 226.91s | 25.09s | 314.19s | success / step-5 checkpoint |
+| Anneal | 186.75s | 25.08s | 298.37s | success / step-5 checkpoint |
+| DAS-RVF Adaptive | 205.22s | 26.57s | 293.89s | success / step-5 checkpoint + state sidecar |
+
+该 smoke 仅证明四模式训练、动态过滤、空 batch 防护、保存和验证链路连通；短轨迹的 success 为 0，不能作为算法效果结论。pilot、正式训练和 256-task 多 seed 评测仍未完成。
 
 ## 正式结果
 

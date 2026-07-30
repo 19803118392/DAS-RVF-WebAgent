@@ -10,7 +10,7 @@
 
 ## 快速执行
 
-服务器预期为 Linux、单张 A100/H100 80GB、至少 64GB RAM 和 200GB 磁盘。克隆后确认 commit，再执行：
+服务器预期为 Linux、单张 40/48GB 或 80GB GPU、至少 64GB RAM 和 200GB 磁盘；运行器会按显存 profile 选择 LoRA 或全参数训练。克隆后确认 commit，再执行：
 
 ```bash
 bash scripts/setup_das_rvf_cloud.sh
@@ -22,14 +22,14 @@ bash scripts/runs/eval_das_rvf_webshop.sh
 
 `smoke` 在隔离目录对四种模式各训练 5 steps；`pilot` 在另一个隔离目录先训练 Fixed 与 DAS-RVF 到 step 5，再严格恢复到 step 20；`full` 从基础模型独立启动四组 100-step 正式实验，并在 step 50/100 保存。相同目录中的续训会由 RAGEN 的自动恢复逻辑加载；自适应模式缺少或不匹配 `adaptive_filter_state.json` 时直接失败。
 
-若只有 40/48GB 显存，使用：
+40/48GB 显存使用 LoRA-32 配置；80GB profile 默认全参数训练（LoRA rank 0）：
 
 ```bash
 export DAS_RVF_MEMORY_PROFILE=48gb
 bash scripts/runs/run_das_rvf_webshop.sh smoke --gpus 0
 ```
 
-该配置固定为 `4×8`，产物名称也包含该 shape；不得与 `8×16` 表格混合比较。
+40/48GB profile 的 pilot/full rollout shape 为 `4×8`；smoke 为缩短连通性验证，默认使用 `4×4`、最多 2 个动作和 16 个验证环境。产物名包含 `lora32` 与实际 shape，不得和 `8×16` 全参数结果混表。
 
 ## 四种方法
 
@@ -44,7 +44,9 @@ bash scripts/runs/run_das_rvf_webshop.sh smoke --gpus 0
 
 ## 验收门槛
 
-在启动正式训练前，必须同时满足：四模式 5-step 无 OOM/NaN/Inf；Fixed 和 DAS-RVF 20-step pilot 完成；DAS-RVF 5→20 state sidecar 严格恢复；GPU 峰值显存有余量；动态 top-p、phase cap、support 和 EMA 与公式一致；完整 pytest 通过。任何一项失败都停止正式训练并保留日志。
+在启动正式训练前，必须同时满足：四模式 5-step 无 OOM/NaN/Inf；Fixed 和 DAS-RVF 20-step pilot 完成；DAS-RVF 5→20 state sidecar 严格恢复；GPU 峰值显存有余量；动态 top-p、phase cap、support 和 EMA 与公式一致；安装脚本列出的项目目标 pytest（40 项）通过。任何一项失败都停止正式训练并保留日志。
+
+仓库包含 veRL、Kimina 等上游子模块的独立测试；裸跑 `pytest` 会收集 Megatron、SGLang、NPU、Lean 等未安装的可选栈。验收范围以 `scripts/setup_das_rvf_cloud.sh` 显式列出的四个项目测试文件为准。
 
 正式评测覆盖未训练模型及 step 50/100，使用固定 256 个验证任务和 generation seed `2024/2025/2026`。环境 seed 由 `seed.val` 控制，解码 seed 由 `rollout.val_kwargs.seed` 控制。分析先按 task 聚合三个解码 seed，再执行 10,000 次 paired bootstrap，主比较为 DAS-RVF 与 Fixed 的成功率和 raw reward 差值。
 

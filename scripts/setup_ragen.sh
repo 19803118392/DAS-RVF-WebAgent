@@ -157,7 +157,10 @@ main() {
 
     print_step "Installing verl dependencies for v0.6.1"
     pushd verl >/dev/null
-    USE_MEGATRON=0 bash scripts/install_vllm_sglang_mcore.sh
+    FLASH_ATTN_WHEEL="flash_attn-2.8.1+cu12torch2.8cxx11abiFALSE-cp312-cp312-linux_x86_64.whl"
+    rm -f "${FLASH_ATTN_WHEEL}"
+    PIP_NO_BUILD_ISOLATION=1 USE_MEGATRON=0 bash scripts/install_vllm_sglang_mcore.sh
+    rm -f "${FLASH_ATTN_WHEEL}"
     pip install --no-deps -e .
     popd >/dev/null
 
@@ -173,10 +176,15 @@ main() {
         together \
         anthropic \
         faiss-cpu==1.11.0 \
-        numpy==1.26.4
+        numpy==1.26.4 \
+        "httpx[socks]" \
+        "transformers>=4.55.2,<5"
 
-    # Reinstall setuptools<70 (vllm may upgrade it, breaking pkg_resources for gym_sokoban)
-    pip install "setuptools<70.0.0"
+    # Keep the NumPy 1.x stack compatible with Python 3.12 dependencies.
+    pip uninstall -y opencv-python
+    pip install "scipy<1.17" "cupy-cuda12x<14" "opencv-python-headless<4.12"
+    # vLLM 0.11 requires setuptools >=77 on Python 3.12.
+    pip install "setuptools>=77.0.3,<80"
 
     print_step "Downloading project data"
     python scripts/download_data.py

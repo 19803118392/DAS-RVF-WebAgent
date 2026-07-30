@@ -4,7 +4,7 @@
 set -e
 
 echo "Setting up webshop..."
-echo "NOTE: please run scripts/setup_ragen_old.sh before running this script"
+echo "NOTE: please run scripts/setup_ragen.sh before running this script"
 
 # Colors for output
 GREEN='\033[0;32m'
@@ -26,6 +26,12 @@ import sys
 
 protected = [
     "torch",
+    "setuptools",
+    "tensordict",
+    "opencv-python-headless",
+    "cupy-cuda12x",
+    "scipy",
+    "numpy",
     "transformers",
     "vllm",
     "flash-attn",
@@ -62,7 +68,7 @@ ensure_conda_env
 # `pkg_resources` is provided by setuptools. Reinstall the packaging toolchain
 # here because this script must work after either base setup path.
 print_step "Ensuring packaging toolchain is available..."
-pip install -U pip "setuptools<70.0.0" wheel
+pip install -U pip "setuptools>=77.0.3,<80" wheel
 
 CONSTRAINTS_FILE=$(build_constraints_file)
 cleanup() {
@@ -72,15 +78,23 @@ trap cleanup EXIT
 
 # WebShop-specific system dependencies.
 print_step "Installing WebShop system dependencies..."
-sudo apt update
-sudo apt install default-jdk -y
-conda install -c conda-forge openjdk=21 maven -y
 
+if command -v sudo >/dev/null 2>&1; then
+    APT=(sudo apt-get)
+elif [ "$(id -u)" -eq 0 ]; then
+    APT=(apt-get)
+else
+    echo "Installing WebShop system dependencies requires root or sudo." >&2
+    exit 1
+fi
+"${APT[@]}" update
+"${APT[@]}" install -y default-jdk maven
+conda install -n ragen --override-channels -c https://conda.anaconda.org/conda-forge openjdk=21 maven -y
 # WebShop-only Python extras. Avoid reinstalling the full base requirements
 # because the B200 setup path intentionally manages those separately.
 # Use constraints so pip cannot silently upgrade fragile core packages.
 print_step "Installing WebShop Python dependencies..."
-pip install -c "${CONSTRAINTS_FILE}" beautifulsoup4 cleantext flask html2text rank_bm25 pyserini thefuzz gdown spacy rich
+pip install -c "${CONSTRAINTS_FILE}" beautifulsoup4 cleantext flask html2text rank_bm25 pyserini==1.0.0 thefuzz gdown spacy rich
 
 # WebShop package and models.
 print_step "Installing WebShop package..."
@@ -95,7 +109,6 @@ python scripts/download_data.py
 # Optional: download full data set. Google Drive links are brittle and should
 # not fail the whole setup if they are rate-limited or permissions change.
 print_step "Downloading full data set (best effort)..."
-conda install -c conda-forge gdown -y
 FULL_DATA_DIR="external/webshop-minimal/webshop_minimal/data/full"
 mkdir -p "${FULL_DATA_DIR}"
 pushd "${FULL_DATA_DIR}" >/dev/null

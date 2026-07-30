@@ -29,6 +29,14 @@ def apply_omega_conf_patch() -> None:
 
     if getattr(verl_config, "_ragen_omega_conf_patch", False):
         return
+    from verl.workers.config.rollout import SamplingConfig
+    if not getattr(SamplingConfig, "_ragen_accepts_seed", False):
+        original_sampling_init = SamplingConfig.__init__
+        def _sampling_init(self, *args, seed=None, **kwargs):
+            original_sampling_init(self, *args, **kwargs)
+            object.__setattr__(self, "seed", seed)
+        SamplingConfig.__init__ = _sampling_init
+        SamplingConfig._ragen_accepts_seed = True
 
     original_fn = verl_config.omega_conf_to_dataclass
 

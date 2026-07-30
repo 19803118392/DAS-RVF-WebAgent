@@ -15,6 +15,18 @@ CONFIG="_6_webshop"
 SAVE_FREQ=50
 NUM_GROUPS=8
 GROUP_SIZE=16
+VAL_ENV_GROUPS="${DAS_RVF_VAL_ENV_GROUPS:-128}"
+VAL_BEFORE_TRAIN="${DAS_RVF_VAL_BEFORE_TRAIN:-True}"
+MAX_ACTIONS_PER_TRAJ="${DAS_RVF_MAX_ACTIONS_PER_TRAJ:-12}"
+ROLLOUT_RESPONSE_LENGTH="${DAS_RVF_ROLLOUT_RESPONSE_LENGTH:-400}"
+MAX_TOKENS_PER_ACTION="${DAS_RVF_MAX_TOKENS_PER_ACTION:-200}"
+LORA_RANK="${DAS_RVF_LORA_RANK:-0}"
+LORA_ALPHA="${DAS_RVF_LORA_ALPHA:-64}"
+PPO_MINI_BATCH_SIZE="${DAS_RVF_PPO_MINI_BATCH_SIZE:-16}"
+COLLAPSE_FIRST_TURN_ENABLED="${DAS_RVF_COLLAPSE_FIRST_TURN_ENABLED:-true}"
+COLLAPSE_MULTI_TURN_ENABLED="${DAS_RVF_COLLAPSE_MULTI_TURN_ENABLED:-true}"
+TRAINER_LOGGER="${DAS_RVF_TRAINER_LOGGER:-['console','wandb']}"
+REUSE_SUCCESS_RESULTS="${DAS_RVF_REUSE_SUCCESS_RESULTS:-false}"
 COMBOS_SELECTION=""
 FILTER_MODES=("nofilter" "fixed" "anneal" "adaptive")
 FILTERS_OPTION="all"
@@ -101,6 +113,18 @@ get_algo_overrides() {
     esac
 }
 
+build_experiment_name() {
+    local task=$1
+    local algo=$2
+    local filter=$3
+    local model_name=$4
+    local tuning_suffix=""
+    if [ "$LORA_RANK" -gt 0 ]; then
+        tuning_suffix="-lora${LORA_RANK}"
+    fi
+    echo "${task}-${algo}-${filter}-${model_name}-${NUM_GROUPS}x${GROUP_SIZE}${tuning_suffix}-linear"
+}
+
 if [ "$GPUS_PROVIDED" = false ]; then
     if command -v nvidia-smi >/dev/null 2>&1; then
         GPU_COUNT=$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')
@@ -124,6 +148,30 @@ fi
 if ! [[ "$NUM_GROUPS" =~ ^[0-9]+$ ]] || [ "$NUM_GROUPS" -lt 1 ] || \
    ! [[ "$GROUP_SIZE" =~ ^[0-9]+$ ]] || [ "$GROUP_SIZE" -lt 1 ]; then
     echo "Error: --num-groups and --group-size must be positive integers"
+    exit 1
+fi
+if ! [[ "$VAL_ENV_GROUPS" =~ ^[0-9]+$ ]] || [ "$VAL_ENV_GROUPS" -lt 1 ] || ! [[ "$MAX_ACTIONS_PER_TRAJ" =~ ^[0-9]+$ ]] || [ "$MAX_ACTIONS_PER_TRAJ" -lt 1 ]; then
+    echo "Error: validation groups and max actions must be positive integers"
+    exit 1
+fi
+if ! [[ "$ROLLOUT_RESPONSE_LENGTH" =~ ^[0-9]+$ ]] || [ "$ROLLOUT_RESPONSE_LENGTH" -lt 1 ] || ! [[ "$MAX_TOKENS_PER_ACTION" =~ ^[0-9]+$ ]] || [ "$MAX_TOKENS_PER_ACTION" -lt 1 ]; then
+    echo "Error: rollout response length and per-action max tokens must be positive integers"
+    exit 1
+fi
+if ! [[ "$LORA_RANK" =~ ^[0-9]+$ ]] || ! [[ "$LORA_ALPHA" =~ ^[0-9]+$ ]] || [ "$LORA_ALPHA" -lt 1 ] || ! [[ "$PPO_MINI_BATCH_SIZE" =~ ^[0-9]+$ ]] || [ "$PPO_MINI_BATCH_SIZE" -lt 1 ]; then
+    echo "Error: LoRA rank/alpha and PPO mini-batch size are invalid"
+    exit 1
+fi
+if [[ "$COLLAPSE_FIRST_TURN_ENABLED" != "true" && "$COLLAPSE_FIRST_TURN_ENABLED" != "false" ]] || [[ "$COLLAPSE_MULTI_TURN_ENABLED" != "true" && "$COLLAPSE_MULTI_TURN_ENABLED" != "false" ]]; then
+    echo "Error: collapse detection flags must be true or false"
+    exit 1
+fi
+if [[ "$VAL_BEFORE_TRAIN" != "True" && "$VAL_BEFORE_TRAIN" != "False" ]]; then
+    echo "Error: DAS_RVF_VAL_BEFORE_TRAIN must be True or False"
+    exit 1
+fi
+if [[ "$REUSE_SUCCESS_RESULTS" != "true" && "$REUSE_SUCCESS_RESULTS" != "false" ]]; then
+    echo "Error: DAS_RVF_REUSE_SUCCESS_RESULTS must be true or false"
     exit 1
 fi
 if (( ${#GPUS[@]} < GPUS_PER_EXP )); then
@@ -284,7 +332,12 @@ run_experiment() {
         "actor_rollout_ref.actor.entropy_coeff=0.001"
         "actor_rollout_ref.actor.entropy_from_logits_with_chunking=True"
         "actor_rollout_ref.actor.filter_loss_scaling=none"
+        "lora.rank=${LORA_RANK}"
+        "lora.alpha=${LORA_ALPHA}"
+        "collapse_detection.first_turn_enabled=${COLLAPSE_FIRST_TURN_ENABLED}"
+        "collapse_detection.multi_turn_enabled=${COLLAPSE_MULTI_TURN_ENABLED}"
         "actor_rollout_ref.rollout.gpu_memory_utilization=${GPU_MEMORY_UTILIZATION}"
+        "actor_rollout_ref.rollout.response_length=${ROLLOUT_RESPONSE_LENGTH}"
         "actor_rollout_ref.rollout.rollout_filter_strategy=${filter_strategy}"
         "actor_rollout_ref.rollout.rollout_filter_top_p_prob_mode=linear"
         "actor_rollout_ref.rollout.rollout_filter_type=largest"
@@ -298,7 +351,8 @@ run_experiment() {
         "actor_rollout_ref.rollout.adaptive_filter.anneal_end_step=60"
         "actor_rollout_ref.rollout.adaptive_filter.ema_decay=0.90"
         "actor_rollout_ref.rollout.adaptive_filter.eps=1.0e-8"
-        "custom_envs.WebShop.max_actions_per_traj=12"
+        "custom_envs.WebShop.max_actions_per_traj=${MAX_ACTIONS_PER_TRAJ}"
+        "custom_envs.WebShop.max_tokens=${MAX_TOKENS_PER_ACTION}"
     )
 
     local env_overrides=()
@@ -312,9 +366,14 @@ run_experiment() {
     algo_overrides=$(get_algo_overrides "$algo")
     read -r -a algo_args <<< "$algo_overrides"
 
-    local name="${task}-${algo}-${filter}-${model_name}-${NUM_GROUPS}x${GROUP_SIZE}-linear"
+    local name
+    name=$(build_experiment_name "$task" "$algo" "$filter" "$model_name")
     local task_dir="${RESULT_ROOT}/${RUN_NAMESPACE}"
     local log_path="${task_dir}/${name}.log"
+    if [ "$REUSE_SUCCESS_RESULTS" = true ] && [ -f "${task_dir}/${name}.result" ] && grep -q 'status=success' "${task_dir}/${name}.result" && grep -q "steps=${STEPS}" "${task_dir}/${name}.result"; then
+        echo "Skipping completed experiment: ${name}" | tee -a "$LOG_FILE"
+        return 0
+    fi
     local checkpoint_dir="${CHECKPOINT_ROOT}/${model_name}/${algo}/${filter}/${name}"
     local gpus_per_exp
     IFS=',' read -r -a gpu_ids <<< "$gpu_list"
@@ -323,11 +382,11 @@ run_experiment() {
     mkdir -p "$task_dir"
     mkdir -p "${checkpoint_dir}"
     START=$(date +%s)
-    CUDA_VISIBLE_DEVICES="${gpu_list}" python train.py --config-name "$config" \
+    OPENAI_API_KEY="${OPENAI_API_KEY:-local-webshop-no-network}" CUDA_VISIBLE_DEVICES="${gpu_list}" python train.py --config-name "$config" \
         model_path="${model_path}" \
         seed.train=42 \
         micro_batch_size_per_gpu=1 \
-        agent_proxy.max_turn=12 \
+        agent_proxy.max_turn="${MAX_ACTIONS_PER_TRAJ}" \
         trainer.project_name="main_webshop" \
         trainer.total_training_steps="${STEPS}" \
         trainer.experiment_name="${name}" \
@@ -335,18 +394,18 @@ run_experiment() {
         trainer.max_actor_ckpt_to_keep=2 \
         trainer.max_critic_ckpt_to_keep=2 \
         trainer.default_local_dir="${checkpoint_dir}" \
-        trainer.logger="['console','wandb']" \
-        trainer.val_before_train=True \
+        trainer.logger="${TRAINER_LOGGER}" \
+        trainer.val_before_train="${VAL_BEFORE_TRAIN}" \
         trainer.n_gpus_per_node="${gpus_per_exp}" \
         system.CUDA_VISIBLE_DEVICES="'${gpu_list}'" \
         actor_rollout_ref.rollout.rollout_filter_value="${filter_value}" \
-        ppo_mini_batch_size=16 \
+        ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE}" \
         es_manager.train.env_groups=${NUM_GROUPS} \
         es_manager.train.group_size=${GROUP_SIZE} \
         es_manager.train.env_configs.n_groups="[${NUM_GROUPS}]" \
-        es_manager.val.env_groups=128 \
+        es_manager.val.env_groups="${VAL_ENV_GROUPS}" \
         es_manager.val.group_size=1 \
-        es_manager.val.env_configs.n_groups="[128]" \
+        es_manager.val.env_configs.n_groups="[${VAL_ENV_GROUPS}]" \
         "${common_overrides[@]}" \
         "${env_overrides[@]}" \
         "${checkpoint_overrides[@]}" \
@@ -589,7 +648,7 @@ done
             if [ "$exp_group" != "$group_label" ]; then
                 continue
             fi
-            name="${task}-${algo}-${filter}-${model_name}-${NUM_GROUPS}x${GROUP_SIZE}-linear"
+            name=$(build_experiment_name "$task" "$algo" "$filter" "$model_name")
             task_dir="${RESULT_ROOT}/${RUN_NAMESPACE}"
             if [ -f "${task_dir}/${name}.result" ]; then
                 cat "${task_dir}/${name}.result"
@@ -603,7 +662,7 @@ done
 FAILED_RUNS=0
 for exp in "${EXPERIMENTS[@]}"; do
     IFS='|' read -r exp_group task model_name algo filter config <<< "$exp"
-    name="${task}-${algo}-${filter}-${model_name}-${NUM_GROUPS}x${GROUP_SIZE}-linear"
+    name=$(build_experiment_name "$task" "$algo" "$filter" "$model_name")
     result_file="${RESULT_ROOT}/${RUN_NAMESPACE}/${name}.result"
     if [ ! -f "$result_file" ] || ! grep -q 'status=success' "$result_file"; then
         FAILED_RUNS=$((FAILED_RUNS + 1))
