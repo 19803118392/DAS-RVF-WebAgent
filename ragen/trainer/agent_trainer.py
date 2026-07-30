@@ -5,6 +5,7 @@ Adapted from the excellently written verl implementation.
 
 import json
 import os
+import time
 import uuid
 import ray
 import torch
@@ -58,6 +59,16 @@ from ragen.trainer.collapse_metrics import CollapseDetector
 from ragen.trainer.gradient_reporter import run_gradient_analysis
 
 from tensordict import TensorDict
+
+
+def _scalarize_metric_tensors(metrics):
+    """Convert scalar tensors so console/W&B loggers retain filter metrics."""
+    return {
+        key: value.item()
+        if torch.is_tensor(value) and value.numel() == 1
+        else value
+        for key, value in metrics.items()
+    }
 
 
 def adjust_batch(batch: DataProto, size_divisor: int, mode: str = "copy") -> DataProto:
@@ -995,6 +1006,54 @@ class RayAgentTrainer(VerlRayPPOTrainer):
         with open(local_latest_checkpointed_iteration, "w") as f:
             f.write(str(self.global_steps))
 
+    def _run_empty_step_boundaries(self, metrics, timing_raw, *, is_last_step):
+        """Run validation/checkpoint hooks for a filtered no-op step."""
+        last_val_metrics = None
+        if (
+            self.val_reward_fn is not None
+            and self.config.trainer.test_freq > 0
+            and (
+                is_last_step
+                or self.global_steps % self.config.trainer.test_freq == 0
+            )
+        ):
+            with marked_timer("testing", timing_raw):
+                val_metrics = self._validate()
+                if is_last_step:
+                    last_val_metrics = val_metrics
+            metrics.update(val_metrics)
+
+        if (
+            self.config.trainer.save_freq > 0
+            and (
+                is_last_step
+                or self.global_steps % self.config.trainer.save_freq == 0
+            )
+        ):
+            with marked_timer("save_checkpoint", timing_raw):
+                self._save_checkpoint()
+
+        eval_time = timing_raw.get("testing", 0.0)
+        collapse_time = timing_raw.get("collapse_metrics", 0.0)
+        train_time = timing_raw.get("gen", 0.0) + timing_raw.get("filter", 0.0)
+        self.train_time_total += train_time
+        self.eval_time_total += eval_time
+        self.collapse_time_total += collapse_time
+        metrics.update(
+            {
+                "timing_s/train_step": train_time,
+                "timing_s/eval_step": eval_time,
+                "timing_s/train_total": self.train_time_total,
+                "timing_s/eval_total": self.eval_time_total,
+                "timing_s/collapse_total": self.collapse_time_total,
+                "timing_s/total": time.time() - self.start_time,
+            }
+        )
+        for timing_name, timing_value in timing_raw.items():
+            metrics[f"timing_s/{timing_name}"] = timing_value
+
+        return last_val_metrics
+
     def fit(self):
         """
         The training loop of PPO.
@@ -1092,7 +1151,6 @@ class RayAgentTrainer(VerlRayPPOTrainer):
 
             return inputs, outputs, scores
 
-        import time
         self.start_time = time.time()
         self.train_time_total = 0.0
         self.eval_time_total = 0.0
@@ -1166,6 +1224,7 @@ class RayAgentTrainer(VerlRayPPOTrainer):
                         if group_rv_table is not None:
                             filter_metrics["rollout/group_rv_table"] = group_rv_table
 
+                    filter_metrics = _scalarize_metric_tensors(filter_metrics)
                     metrics.update(filter_metrics)
 
                     # Add kept ratio to meta_info for loss scaling
@@ -1234,9 +1293,23 @@ class RayAgentTrainer(VerlRayPPOTrainer):
                         if self.config.trainer.get("exit_after_gradient_analysis", False):
                             metrics["trainer/exited_after_gradient_analysis"] = 1.0
 
+                    # An empty filtered batch is a valid no-op training step. It
+                    # must not skip step-boundary side effects: otherwise a
+                    # final empty step reports success while leaving the
+                    # checkpoint tracker behind the requested global step.
+                    empty_last_val_metrics = self._run_empty_step_boundaries(
+                        metrics,
+                        timing_raw,
+                        is_last_step=is_last_step,
+                    )
+                    if is_last_step:
+                        last_val_metrics = empty_last_val_metrics
+
                     logger.log(data=metrics, step=self.global_steps)
 
                     if self.early_stopped or is_last_step:
+                        if is_last_step:
+                            pprint(f"Final validation metrics: {last_val_metrics}")
                         _finish_logger()
                         progress_bar.close()
                         return

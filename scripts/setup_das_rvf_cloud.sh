@@ -23,6 +23,7 @@ python -m pytest \
     tests/test_rollout_filter.py \
     tests/test_das_rvf_analysis.py \
     tests/test_webshop_business.py \
+    tests/test_empty_filtered_step_checkpoint.py \
     -q
 
 bash scripts/das_rvf/preflight.sh

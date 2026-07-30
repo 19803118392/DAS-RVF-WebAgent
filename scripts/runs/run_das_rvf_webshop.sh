@@ -72,11 +72,29 @@ case "$STAGE" in
     pilot)
         # Pilot has an isolated namespace: create step 5, then strictly resume
         # the same Fixed and DAS-RVF runs to step 20.
+        export DAS_RVF_VAL_ENV_GROUPS="${DAS_RVF_PILOT_VAL_ENV_GROUPS:-64}"
+        export DAS_RVF_VAL_BEFORE_TRAIN="${DAS_RVF_PILOT_VAL_BEFORE_TRAIN:-False}"
+        export DAS_RVF_MAX_ACTIONS_PER_TRAJ="${DAS_RVF_PILOT_MAX_ACTIONS_PER_TRAJ:-6}"
+        export DAS_RVF_ROLLOUT_RESPONSE_LENGTH="${DAS_RVF_PILOT_RESPONSE_LENGTH:-200}"
+        export DAS_RVF_MAX_TOKENS_PER_ACTION="${DAS_RVF_PILOT_MAX_TOKENS_PER_ACTION:-100}"
+        export DAS_RVF_PPO_MINI_BATCH_SIZE="${DAS_RVF_PILOT_PPO_MINI_BATCH_SIZE:-8}"
+        export DAS_RVF_COLLAPSE_FIRST_TURN_ENABLED="${DAS_RVF_PILOT_COLLAPSE_FIRST_TURN_ENABLED:-false}"
+        export DAS_RVF_COLLAPSE_MULTI_TURN_ENABLED="${DAS_RVF_PILOT_COLLAPSE_MULTI_TURN_ENABLED:-false}"
         run_stage 5 5 fixed,adaptive das_rvf_pilot
         run_stage 20 5 fixed,adaptive das_rvf_pilot
         ;;
     full)
         # Formal runs are independent from smoke/pilot checkpoints.
+        # The 40/48GB profile uses the same resource envelope validated by the
+        # pilot; the original 12-turn/mini-batch-16 shape OOMs on a 48GB GPU.
+        if [ "$PROFILE" = "48gb" ] || [ "$PROFILE" = "40gb" ]; then
+            export DAS_RVF_MAX_ACTIONS_PER_TRAJ="${DAS_RVF_FULL_MAX_ACTIONS_PER_TRAJ:-6}"
+            export DAS_RVF_ROLLOUT_RESPONSE_LENGTH="${DAS_RVF_FULL_RESPONSE_LENGTH:-200}"
+            export DAS_RVF_MAX_TOKENS_PER_ACTION="${DAS_RVF_FULL_MAX_TOKENS_PER_ACTION:-100}"
+            export DAS_RVF_PPO_MINI_BATCH_SIZE="${DAS_RVF_FULL_PPO_MINI_BATCH_SIZE:-8}"
+            export DAS_RVF_COLLAPSE_FIRST_TURN_ENABLED="${DAS_RVF_FULL_COLLAPSE_FIRST_TURN_ENABLED:-false}"
+            export DAS_RVF_COLLAPSE_MULTI_TURN_ENABLED="${DAS_RVF_FULL_COLLAPSE_MULTI_TURN_ENABLED:-false}"
+        fi
         run_stage 100 50 nofilter,fixed,anneal,adaptive das_rvf_full
         ;;
     nofilter|fixed|filter|anneal|adaptive)

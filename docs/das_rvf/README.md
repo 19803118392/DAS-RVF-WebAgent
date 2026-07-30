@@ -29,7 +29,16 @@ export DAS_RVF_MEMORY_PROFILE=48gb
 bash scripts/runs/run_das_rvf_webshop.sh smoke --gpus 0
 ```
 
-40/48GB profile 的 pilot/full rollout shape 为 `4×8`；smoke 为缩短连通性验证，默认使用 `4×4`、最多 2 个动作和 16 个验证环境。产物名包含 `lora32` 与实际 shape，不得和 `8×16` 全参数结果混表。
+40/48GB profile 的 pilot/full rollout shape 为 `4×8`。为保证 RTX 4090 上的非空反向传播有显存余量，二者默认最多 6 个动作、每步 100 tokens、rollout response length 200、PPO mini-batch 8，并关闭高开销 collapse 诊断；pilot 另使用 64 个验证环境。80GB full 保持 12-turn、PPO mini-batch 16 配置。smoke 为缩短连通性验证，默认使用 `4×4`、最多 2 个动作和 16 个验证环境。产物名包含 `lora32` 与实际 shape，不得和 `8×16` 全参数结果混表。
+
+若模型已下载到工作盘缓存，离线执行时需显式指向同一缓存，避免新 shell 回退到不完整的默认缓存：
+
+```bash
+export HF_HOME=/root/autodl-tmp/.cache/huggingface
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export WANDB_MODE=offline
+```
 
 ## 四种方法
 
@@ -44,9 +53,9 @@ bash scripts/runs/run_das_rvf_webshop.sh smoke --gpus 0
 
 ## 验收门槛
 
-在启动正式训练前，必须同时满足：四模式 5-step 无 OOM/NaN/Inf；Fixed 和 DAS-RVF 20-step pilot 完成；DAS-RVF 5→20 state sidecar 严格恢复；GPU 峰值显存有余量；动态 top-p、phase cap、support 和 EMA 与公式一致；安装脚本列出的项目目标 pytest（40 项）通过。任何一项失败都停止正式训练并保留日志。
+在启动正式训练前，必须同时满足：四模式 5-step 无 OOM/NaN/Inf；Fixed 和 DAS-RVF 20-step pilot 完成；DAS-RVF 5→20 state sidecar 严格恢复；GPU 峰值显存有余量；动态 top-p、phase cap、support 和 EMA 与公式一致；安装脚本列出的项目目标 pytest（43 项）通过。任何一项失败都停止正式训练并保留日志。
 
-仓库包含 veRL、Kimina 等上游子模块的独立测试；裸跑 `pytest` 会收集 Megatron、SGLang、NPU、Lean 等未安装的可选栈。验收范围以 `scripts/setup_das_rvf_cloud.sh` 显式列出的四个项目测试文件为准。
+仓库包含 veRL、Kimina 等上游子模块的独立测试；裸跑 `pytest` 会收集 Megatron、SGLang、NPU、Lean 等未安装的可选栈。验收范围以 `scripts/setup_das_rvf_cloud.sh` 显式列出的五个项目测试文件为准。
 
 正式评测覆盖未训练模型及 step 50/100，使用固定 256 个验证任务和 generation seed `2024/2025/2026`。环境 seed 由 `seed.val` 控制，解码 seed 由 `rollout.val_kwargs.seed` 控制。分析先按 task 聚合三个解码 seed，再执行 10,000 次 paired bootstrap，主比较为 DAS-RVF 与 Fixed 的成功率和 raw reward 差值。
 
